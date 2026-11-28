@@ -16,6 +16,7 @@
 #include "hardware/gpio.h"
 #include "hardware/structs/io_qspi.h"
 #include "hardware/structs/sio.h"
+#include "hardware/structs/usb.h"
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "hardware/xip_cache.h"
@@ -27,6 +28,7 @@
 #ifdef __arm__
 #include "hardware/irq.h"
 #include "hardware/structs/m33.h"
+#include "hardware/structs/nvic.h"
 #else
 #include "hardware/regs/rvcsr.h"
 #include "hardware/riscv.h"
@@ -60,35 +62,151 @@ __attribute__((weak)) void app_on_fault(uint32_t reason, uintptr_t pc) {
 
 __attribute__((weak)) void app_on_exit(int code) { (void)code; }  /* main() then parks the CPU */
 
+/* ---- UART 0 after a fault ----
+ * Inside isr_hardfault (above every interrupt) or isr_riscv_machine_exception (interrupts off), the
+ * USB interrupt never runs, nor does pico-sdk's stdio worker, so at most the first packet of
+ * app_on_fault's report would leave. Once a fault handler has set in_fault, UART 0 drives TinyUSB by
+ * hand instead: it runs the USB interrupt's handler whenever the controller has something for it,
+ * then tud_task, and writes through TinyUSB's CDC buffer, around pico-sdk's stdio and its mutex, which
+ * the fault may have left held. It gives up after BSP_FAULT_USB_TIMEOUT_MS without progress (the host
+ * not reading, or gone), for the rest of the report too, so that whatever app_on_fault does next
+ * still happens. It sends nothing if the fault interrupted pico-sdk's USB code or TinyUSB, whose
+ * state may then be half updated. */
+#ifndef BSP_FAULT_USB_TIMEOUT_MS
+#define BSP_FAULT_USB_TIMEOUT_MS 100 /* -1: wait for the host for ever */
+#endif
+
+static volatile bool in_fault;      /* set by the fault handlers */
+static bool fault_usb_ok;           /* in_fault: USB may be driven, and has not timed out */
+static volatile uint32_t usb_calls; /* calls into pico-sdk's USB serial code under way, any context */
+
+#ifdef __arm__
+static bool irq_active(const uint32_t active[2], unsigned irq) { return (active[irq / 32] >> (irq % 32)) & 1u; }
+#endif
+
+/* Whether the fault came while pico-sdk's USB serial code or TinyUSB was running. */
+static bool usb_interrupted(void) {
+    if (usb_calls) return true;
+#ifdef __arm__
+    /* Active, running or preempted: the controller's interrupt, or a spare one, where pico-sdk's
+     * stdio runs tud_task. */
+    const uint32_t active[2] = {nvic_hw->iabr[0], nvic_hw->iabr[1]};
+    if (irq_active(active, USBCTRL_IRQ)) return true;
+    for (unsigned irq = FIRST_USER_IRQ; irq < FIRST_USER_IRQ + NUM_USER_IRQS; irq++)
+        if (irq_active(active, irq)) return true;
+    return false;
+#else
+    /* The interrupt being handled when the exception came (meicontext): the innermost one only,
+     * enough while pico-sdk's interrupts share their default priority, none preempting another. */
+    const uint exception = __get_current_exception();
+    if (!exception) return false;
+    const uint irq = exception - VTABLE_FIRST_IRQ;
+    return irq == USBCTRL_IRQ || (irq >= FIRST_USER_IRQ && irq < FIRST_USER_IRQ + NUM_USER_IRQS);
+#endif
+}
+
+static void fault_usb_poll(void) {
+    if (usb_hw->ints) tud_int_handler(0); /* what the USB interrupt would have done */
+    tud_task();                           /* and the work it queued */
+}
+
+static bool fault_usb_timed_out(uint32_t since_us) {
+    return BSP_FAULT_USB_TIMEOUT_MS >= 0 && time_us_32() - since_us > (uint32_t)BSP_FAULT_USB_TIMEOUT_MS * 1000u;
+}
+
+static void fault_usb_out(const char *buf, uint32_t len) {
+    uint32_t since = time_us_32();
+    while (len && fault_usb_ok) {
+        fault_usb_poll();
+        const uint32_t n = tud_cdc_connected() ? tud_cdc_write(buf, len) : 0;
+        tud_cdc_write_flush();
+        if (n) {
+            buf += n;
+            len -= n;
+            since = time_us_32();
+        } else if (!tud_cdc_connected() || fault_usb_timed_out(since)) {
+            fault_usb_ok = false;
+        }
+    }
+}
+
+/* Until TinyUSB's buffer is empty: its last packet is then in the controller, which sends it when
+ * the host asks, whatever the core does. */
+static void fault_usb_drain(void) {
+    uint32_t since = time_us_32(), queued = UINT32_MAX;
+    while (fault_usb_ok && tud_cdc_connected()) {
+        fault_usb_poll();
+        tud_cdc_write_flush();
+        const uint32_t now = CFG_TUD_CDC_TX_BUFSIZE - tud_cdc_write_available();
+        if (now == 0) return;
+        if (now != queued) {
+            queued = now;
+            since = time_us_32();
+        } else if (fault_usb_timed_out(since)) {
+            fault_usb_ok = false;
+        }
+    }
+}
+
+static int fault_usb_in(char *buf, int len) {
+    if (!fault_usb_ok || len <= 0) return PICO_ERROR_NO_DATA;
+    fault_usb_poll();
+    const uint32_t n = tud_cdc_read(buf, (uint32_t)len);
+    return n ? (int)n : PICO_ERROR_NO_DATA;
+}
+
 /* ---- UART 0: the RP2350's own USB serial port; stdin and stdout too ---- */
 
 /* Bytes move only from the USB interrupt: with interrupts masked, output would wait in TinyUSB's
  * buffer, or be dropped once it is full. So interrupts are let in for the duration of the call. */
 static void usb_out(const char *buf, int len) {
+    if (in_fault) {
+        if (len > 0) fault_usb_out(buf, (uint32_t)len);
+        return;
+    }
+    usb_calls++;
     const uint32_t saved = save_and_disable_interrupts();
     enable_interrupts();
     stdio_usb.out_chars(buf, len);
     restore_interrupts(saved);
+    usb_calls--;
 }
 
 static int usb_in(char *buf, int len) {
+    if (in_fault) return fault_usb_in(buf, len);
+    usb_calls++;
     const uint32_t saved = save_and_disable_interrupts();
     enable_interrupts();
     const int n = stdio_usb.in_chars(buf, len);
     restore_interrupts(saved);
+    usb_calls--;
     return n;
 }
 
 /* Until the host took everything queued, or went away: bsp_reset() would otherwise cut it off. */
 static void usb_drain(void) {
+    if (in_fault) {
+        fault_usb_drain();
+        return;
+    }
+    usb_calls++;
     const uint32_t saved = save_and_disable_interrupts();
     enable_interrupts();
     stdio_usb.out_flush();
     while (stdio_usb_connected() && tud_cdc_write_available() < CFG_TUD_CDC_TX_BUFSIZE) tight_loop_contents();
     restore_interrupts(saved);
+    usb_calls--;
 }
 
-static void lean_out_flush(void) { stdio_usb.out_flush(); }
+static void lean_out_flush(void) {
+    if (in_fault) {
+        if (fault_usb_ok) tud_cdc_write_flush();
+        return;
+    }
+    usb_calls++;
+    stdio_usb.out_flush();
+    usb_calls--;
+}
 
 /* printf and getchar go through the same path as bsp_uart_tx/rx, bytes as they are: no "\r"
  * added before "\n", as on the other boards. */
@@ -299,25 +417,34 @@ void __not_in_flash_func(bsp_cycle_timer_ack)(void) { bsp_cycle_timer_stop(); }
 /* The heap is newlib's, grown by pico-sdk's own _sbrk; its use is counted by src/bsp_heap.c (contract
  * 1.4), pico-sdk's malloc wrappers being left out (SKIP_PICO_MALLOC, CMakeLists.txt). */
 
-/* ---- faults: tell the application, then stop the core ----
- * The board is then unreachable over USB until a power cycle (the hub's, through lean-hwbridge):
- * the firmware then services USB again while it waits for a host, and picotool can reach it. */
-
-#ifdef __arm__
-void isr_hardfault(void) {
-    app_on_fault(APP_FAULT_HARD, 0);
+/* ---- faults: tell the application, then park the core ----
+ * What app_on_fault sends on UART 0 goes out over USB, driven by hand (above), and is drained. The
+ * core then parks, still serving USB, so that picotool can reboot the board through pico-sdk's reset
+ * interface and load the next firmware. Not if the fault interrupted the USB code: the board is then
+ * unreachable over USB until a power cycle (the hub's, through lean-hwbridge). A fault inside the
+ * fault path parks the core at once, without USB. */
+static void __attribute__((noreturn)) on_fault(uintptr_t pc) {
+    bool serve_usb = false;
+    if (!in_fault) {
+        serve_usb = fault_usb_ok = !usb_interrupted();
+        in_fault = true;
+        app_on_fault(APP_FAULT_HARD, pc);
+        fault_usb_drain();
+    }
     for (;;) {
+        if (serve_usb) fault_usb_poll();
     }
 }
+
+#ifdef __arm__
+void isr_hardfault(void) { on_fault(0); }
 #else
 /* Every synchronous exception lands here, straight from the vector table: this never returns, so
  * it needs no trap frame of its own. In RAM, as the vector table is: its `j` cannot reach flash. */
 void __not_in_flash_func(isr_riscv_machine_exception)(void) {
     uintptr_t pc;
     __asm volatile("csrr %0, mepc" : "=r"(pc));
-    app_on_fault(APP_FAULT_HARD, pc);
-    for (;;) {
-    }
+    on_fault(pc);
 }
 #endif
 

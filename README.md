@@ -42,7 +42,7 @@ the ELF itself.
 | Heap usage | lean-bsp's heap counter (contract 1.4), `src/bsp_heap.c`: the bytes requested from `malloc`, `calloc` and `realloc` and not freed yet, at most since the last reset. pico-sdk's own malloc wrappers are left out (`SKIP_PICO_MALLOC`); the heap is newlib's, grown by pico-sdk's `_sbrk` up to the end of main RAM |
 | Reset | watchdog reboot, once the host took the pending output |
 | `app_tick` | from a 1 ms repeating timer, run only when the application defines `app_tick` |
-| `app_on_fault` | from the HardFault handler (`pc` is 0) on Cortex-M33, from the machine exception handler (`pc` is `mepc`) on Hazard3; the core then stops |
+| `app_on_fault` | from the HardFault handler (`pc` is 0) on Cortex-M33, from the machine exception handler (`pc` is `mepc`) on Hazard3, with every interrupt held off; what it sends on UART 0 still leaves over USB (below), then the core parks |
 | `app_on_exit` | default does nothing: `main()` then parks the CPU, USB still serviced |
 | Flash/NVM | region 0, `flash-upper-half`, on both targets: the upper 2 MB of the 4 MB QSPI flash (0x10200000, a Winbond W25Q32RV), 4 KiB sectors, 8-byte program unit, no zero overwrite (the W25Q32RV specifies programming for erased locations only). The image must fit the lower 2 MB (the link checks it). A write refuses a destination that does not read erased, then programs one unit at a time (its 256-byte page, 0xFF around it) and reads back; an erase checks its sectors read erased. Interrupts are masked for each sector erase (30 ms typical, 240 ms at most) and each program, not between them. A load through lean-hwbridge (picotool) rewrites only the image's sectors: the region keeps its content |
 
@@ -59,6 +59,20 @@ services USB. So:
   reach past what holds the cycle timer's competitors off (BASEPRI, `mie`) or out of a running
   exception handler: output from the cycle timer's handler, or while the timer runs, must wait
   (buffer it, send it afterwards from thread mode).
+- `app_on_fault`'s output is the exception: the fault handlers drive USB by hand while it runs (they
+  call TinyUSB's interrupt handler and `tud_task` themselves, and write around pico-sdk's stdio and
+  its mutex), and drain it before the core parks. They give up after `BSP_FAULT_USB_TIMEOUT_MS`
+  (100 ms by default) without progress, the host not reading or gone, so that whatever
+  `app_on_fault` does next still happens; `--define BSP_FAULT_USB_TIMEOUT_MS=-1` makes them wait for
+  ever, for a debugger session (an application's `BSP_` defines reach this BSP's sources too). They
+  send nothing if the fault interrupted pico-sdk's USB code or TinyUSB, whose state may be half
+  updated, and `printf` from `app_on_fault` may stall if the fault interrupted a `printf`: report
+  with `bsp_uart_tx`.
+- After `app_main` returns, `main()` parks with interrupts enabled, whatever the application left
+  masked, so picotool can still reboot the board into BOOTSEL and load the next firmware.
+- After a fault the core parks, still serving USB, so picotool can still reboot the board and load
+  the next firmware. Not if the fault interrupted the USB code: only a power cycle (the hub's,
+  through lean-hwbridge) then makes the board reachable again.
 
 ### The cycle timer's handler
 
@@ -68,10 +82,6 @@ context, LR holds EXC_RETURN. On Hazard3 the machine timer's slot of
 pico-sdk's vector table enters the BSP's `isr_riscv_machine_timer`, which saves the registers a call
 may change and calls the handler; the interrupted pc is `mepc`, which the handler may read and
 rewrite (the return goes there). The interrupted registers themselves are out of its reach.
-- After `app_main` returns, `main()` parks with interrupts enabled, whatever the application left
-  masked, so picotool can still reboot the board into BOOTSEL and load the next firmware.
-- After a fault the core stops and USB with it: only a power cycle (the hub's, through lean-hwbridge)
-  makes the board reachable again.
 
 A firmware that does not service USB at all (or a fresh board) is loaded once by hand: hold BOOTSEL
 while plugging the board in, then `picotool load -x <elf>`.

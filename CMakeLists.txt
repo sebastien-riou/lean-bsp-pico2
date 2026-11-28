@@ -34,6 +34,10 @@ if(LEAN_BSP_APP_SOURCES)
 endif()
 set_target_properties(firmware PROPERTIES OUTPUT_NAME ${LEAN_BSP_APP_NAME} RUNTIME_OUTPUT_DIRECTORY ${LEAN_BSP_OUTPUT_DIR})
 target_include_directories(firmware PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include)
+# The application's BSP_ defines tune this BSP (BSP_FAULT_USB_TIMEOUT_MS, README): they reach its sources too
+set(LEAN_BSP_BSP_DEFINES ${LEAN_BSP_APP_DEFINES})
+list(FILTER LEAN_BSP_BSP_DEFINES INCLUDE REGEX "^BSP_")
+target_compile_definitions(firmware PRIVATE ${LEAN_BSP_BSP_DEFINES})
 target_link_libraries(firmware PRIVATE pico_stdlib hardware_watchdog hardware_xip_cache hardware_flash)
 target_link_options(firmware PRIVATE "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
 # An archive the application built itself, linked after the objects, with the flags it needs
