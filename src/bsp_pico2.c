@@ -437,7 +437,20 @@ static void __attribute__((noreturn)) on_fault(uintptr_t pc) {
 }
 
 #ifdef __arm__
-void isr_hardfault(void) { on_fault(0); }
+/* A handler in C cannot find the frame the core stacked, so each fault enters here first. The frame
+ * is on the main or the process stack, as bit 2 of EXC_RETURN (lr) says, and its word 6 is the
+ * address of the faulting instruction (of a later one for an imprecise bus fault). MemManage,
+ * BusFault and UsageFault escalate to HardFault unless an application enables them (SHCSR). */
+void __attribute__((used, noreturn)) bsp_fault_stacked(const uint32_t *frame) { on_fault(frame[6]); }
+
+#define BSP_FAULT_ENTRY(handler)                                                              \
+    void __attribute__((naked)) handler(void) {                                               \
+        __asm volatile("tst lr, #4\n\tite eq\n\tmrseq r0, msp\n\tmrsne r0, psp\n\tb bsp_fault_stacked\n"); \
+    }
+BSP_FAULT_ENTRY(isr_hardfault)
+BSP_FAULT_ENTRY(isr_memmanage)
+BSP_FAULT_ENTRY(isr_busfault)
+BSP_FAULT_ENTRY(isr_usagefault)
 #else
 /* Every synchronous exception lands here, straight from the vector table: this never returns, so
  * it needs no trap frame of its own. In RAM, as the vector table is: its `j` cannot reach flash. */
