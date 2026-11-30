@@ -35,6 +35,9 @@ if(LEAN_BSP_APP_SOURCES)
     if(NOT PICO_NO_GC_SECTIONS)
         target_compile_options(lean_app PRIVATE -ffunction-sections -fdata-sections)
     endif()
+    # The application's own flags (app.toml cflags, contract 1.7): after the build type's and the ones
+    # above, so that they win
+    target_compile_options(lean_app PRIVATE ${LEAN_BSP_APP_CFLAGS})
     target_sources(firmware PRIVATE $<TARGET_OBJECTS:lean_app>)
 endif()
 set_target_properties(firmware PROPERTIES OUTPUT_NAME ${LEAN_BSP_APP_NAME} RUNTIME_OUTPUT_DIRECTORY ${LEAN_BSP_OUTPUT_DIR})

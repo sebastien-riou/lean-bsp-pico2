@@ -1,7 +1,9 @@
-/* bsp_api.h - lean-bsp contract 1.6
+/* bsp_api.h - lean-bsp contract 1.7
  *
  * Shared by every lean-bsp BSP and every lean-bsp application. Each BSP keeps
  * a byte-identical copy at include/bsp_api.h; `lean-bsp check` verifies it.
+ * 1.7 changes nothing below: its BSPs compile the application's sources with
+ * the application's own compiler flags (app.toml cflags), after their own.
  */
 #pragma once
 #include <stdint.h>
@@ -12,7 +14,7 @@
 extern "C" {
 #endif
 
-#define LEAN_BSP_CONTRACT_VERSION "1.6"
+#define LEAN_BSP_CONTRACT_VERSION "1.7"
 
 /* ---- BSP -> app hooks ----
  * app_main is required and defined by the application. The BSP provides weak,
