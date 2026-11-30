@@ -1,6 +1,6 @@
 [bsp]
 name = "pico2"
-lean_bsp_contract_version = "1.5"
+lean_bsp_contract_version = "1.6"
 version = "0.1.0"
 description = "Raspberry Pi Pico 2 board (RP2350: Cortex-M33 and Hazard3 RISC-V targets)"
 maintainer = "sebastien.riou@pqshield.com"
@@ -29,6 +29,7 @@ heap_usage = true                    # src/bsp_heap.c, lean-bsp's heap counter
 flash_read = true                    # NVM region 0, the upper half of the flash
 flash_erase = true
 flash_write = true
+helper_cores = true                  # core 1 of the pair, on both targets (contract 1.6)
 
 [[bsp.nvm_regions]]
 name = "flash-upper-half"            # never loaded: the image stays in the lower half
@@ -51,10 +52,10 @@ vendor = "Winbond"
 part = "W25Q32RV"                    # as the board documentation names it
 checked = false                      # declared only
 
-# The RP2350 runs either its two Cortex-M33 or its two Hazard3 cores, never a mix; the BSP uses
-# core 0 of the pair. The Cortex-M33 cflags are nucleo-u5a5's, which select the same multilib and
-# predefined macros as pico-sdk's own toolchain files (-march=armv8-m.main+fp+dsp), and give the
-# same code: one archive per CPU serves both boards.
+# The RP2350 runs either its two Cortex-M33 or its two Hazard3 cores, never a mix; the application
+# runs on core 0 of the pair, and core 1 is its helper. The Cortex-M33 cflags are nucleo-u5a5's,
+# which select the same multilib and predefined macros as pico-sdk's own toolchain files
+# (-march=armv8-m.main+fp+dsp), and give the same code: one archive per CPU serves both boards.
 [[bsp.targets]]
 name = "cortex-m33"
 cpu = "cortex-m33"
@@ -62,6 +63,7 @@ toolchain = "arm-none-eabi"
 cflags = ["-mcpu=cortex-m33", "-mthumb", "-mfpu=fpv5-sp-d16", "-mfloat-abi=softfp"]
 run_mode = "auto-after-load"
 trustzone = "secure"                 # pico-sdk's rp2350-arm-s platform
+helpers = 1                          # the second Cortex-M33
 
 [[bsp.targets]]
 name = "rv32imcb"
@@ -69,3 +71,4 @@ cpu = "rv32imcb"                     # the name applications already use for thi
 toolchain = "riscv-none-elf"
 cflags = ["-march=rv32imac_zicsr_zifencei_zba_zbb_zbs_zbkb", "-mabi=ilp32"]
 run_mode = "auto-after-load"
+helpers = 1                          # the second Hazard3

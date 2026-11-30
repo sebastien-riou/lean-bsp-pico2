@@ -19,7 +19,8 @@
  *  - read: memcpy through XIP.
  * Status: BSP_NVM_OK; 1, 2 outside the region; 3 misaligned address; 4 size not a multiple of the
  * program unit; 5 a sector or a write read back different after the operation; BSP_NVM_REFUSED a
- * destination byte was not erased, nothing programmed.
+ * destination byte was not erased, nothing programmed; 7 a helper core is busy (contract 1.6): it may be
+ * running from flash, which serves no code while it is erased or programmed.
  * The flash ignores program and erase instructions for up to 5 ms after power-up (tPUW); the
  * read back catches one that was lost. */
 #include <stdbool.h>
@@ -65,6 +66,7 @@ static bool erased(const uint8_t *p, uintptr_t size) {
 
 static uint8_t nvm0_erase(void *base_address, unsigned n_pages) {
     if (n_pages == 0) return BSP_NVM_OK;
+    if (bsp_helper_busy(1)) return 7;
     const uintptr_t base = (uintptr_t)base_address;
     if ((uintptr_t)n_pages > NVM0_SIZE / FLASH_SECTOR_SIZE) return 2;
     if (!in_region(base, (uintptr_t)n_pages * FLASH_SECTOR_SIZE)) return base < NVM0_BASE ? 1 : 2;
@@ -81,6 +83,7 @@ static uint8_t nvm0_erase(void *base_address, unsigned n_pages) {
 
 static uint8_t nvm0_write(void *dst, const void *src, uintptr_t size) {
     if (size == 0) return BSP_NVM_OK;
+    if (bsp_helper_busy(1)) return 7;
     const uintptr_t addr = (uintptr_t)dst;
     if (!in_region(addr, size)) return addr < NVM0_BASE ? 1 : 2;
     if (addr % NVM0_WRITE_SIZE) return 3;

@@ -1,4 +1,4 @@
-/* bsp_api.h - lean-bsp contract 1.5
+/* bsp_api.h - lean-bsp contract 1.6
  *
  * Shared by every lean-bsp BSP and every lean-bsp application. Each BSP keeps
  * a byte-identical copy at include/bsp_api.h; `lean-bsp check` verifies it.
@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define LEAN_BSP_CONTRACT_VERSION "1.5"
+#define LEAN_BSP_CONTRACT_VERSION "1.6"
 
 /* ---- BSP -> app hooks ----
  * app_main is required and defined by the application. The BSP provides weak,
@@ -28,7 +28,8 @@ void app_on_exit(int code);                       /* app_main returned code */
 
 enum {
     APP_FAULT_HARD = 0, APP_FAULT_ASSERT, APP_FAULT_STACK_OVERFLOW,
-    APP_FAULT_WATCHDOG, APP_FAULT_UNKNOWN
+    APP_FAULT_WATCHDOG, APP_FAULT_UNKNOWN,
+    APP_FAULT_HELPER                      /* a helper core faulted, pc is its instruction (since 1.6) */
 };
 
 /* ---- app -> BSP primitives: strong, BSP-owned, mandatory ----
@@ -127,6 +128,36 @@ typedef struct {
  * The application runs in the CPU's most privileged mode. An application that drives hardware the
  * contract does not cover leaves alone the peripherals the BSP reserves ([bsp.mcu] reserved,
  * listed by `lean-bsp show-bsp`); the rest is its own once bsp_init has returned. */
+
+/* ---- helper cores: optional, bsp.toml primitive helper_cores (since contract 1.6) ----
+ * Cores besides the application core (the one running app_main) that the application may run code
+ * on, numbered from 1; the application core is 0. A target's helpers are cores of its own cpu that
+ * run code from the same image. lean-bsp passes LEAN_BSP_HELPERS, their number, to the
+ * application's compilation; it is not defined when the target offers none.
+ *  - bsp_helper_start(h, stack, stack_bytes, ctx) makes helper h enter app_helper_main(h, ctx) on
+ *    that stack, which the application owns: 16-byte aligned, a multiple of 16 bytes. It returns at
+ *    once, false when h does not exist or is not parked. bsp_helper_busy(h) is true from that call
+ *    until app_helper_main returns; the helper then parks again and may be started again.
+ *  - A parked helper sleeps: it executes nothing between wake-ups and nothing from flash when one
+ *    wakes it, so it costs the application core nothing, before its first start as after.
+ *  - On a helper, interrupts are off and the application calls only bsp_cycle_count (that core's
+ *    own counter), bsp_cpu_freq_hz (its own clock) and bsp_core_index; it does not allocate. The
+ *    application core may call every primitive while a helper runs, bsp_clear_caches included,
+ *    but NVM erase and write fail while a helper is busy on a BSP whose flash stops serving code
+ *    while it is programmed.
+ *  - Every RAM the application reaches, the application core's stack included, is shared with
+ *    the helpers and coherent without cache maintenance, and C11 atomics on 32-bit objects work
+ *    across cores. The application may use the CPU's wait-for-event and send-event instructions
+ *    (WFE and SEV on Arm): an event sent on one core wakes a core waiting on another. Events may
+ *    be spurious; a parked helper that one wakes goes back to sleep.
+ *  - A fault on a helper parks it, and the application core reports it as
+ *    app_on_fault(APP_FAULT_HELPER, pc), pc the helper's faulting instruction.
+ * app_helper_main is a BSP -> app hook: a BSP that offers helpers gives it a weak default that
+ * returns at once. */
+void     app_helper_main(unsigned helper, void *ctx);
+bool     bsp_helper_start(unsigned helper, void *stack, size_t stack_bytes, void *ctx);
+bool     bsp_helper_busy(unsigned helper);
+unsigned bsp_core_index(void);          /* 0 on the application core, h on helper h */
 
 /* ---- capability introspection: runtime, const, BSP-populated ---- */
 typedef struct {

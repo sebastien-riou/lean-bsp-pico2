@@ -6,7 +6,9 @@
  *  - main() waits for a host to open the port (DTR) before the application starts: nothing it
  *    prints is lost, whenever the host comes;
  *  - UART 0 enables interrupts while it moves bytes, since only the USB interrupt does;
- *  - once app_main returns, main() parks with interrupts enabled, so the board stays reachable. */
+ *  - once app_main returns, main() parks with interrupts enabled, so the board stays reachable.
+ * The application runs on core 0 of the pair; core 1 is its one helper (contract 1.6), which stays
+ * in the boot ROM's wait until the application first starts it. */
 #include <limits.h>
 
 #include "bsp_api.h"
@@ -20,6 +22,7 @@
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "hardware/xip_cache.h"
+#include "pico/multicore.h"
 #include "pico/stdio/driver.h"
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
@@ -28,8 +31,10 @@
 #ifdef __arm__
 #include "hardware/irq.h"
 #include "hardware/structs/m33.h"
+#include "hardware/structs/m33_eppb.h"
 #include "hardware/structs/nvic.h"
 #else
+#include "hardware/irq.h"
 #include "hardware/regs/rvcsr.h"
 #include "hardware/riscv.h"
 #endif
@@ -61,6 +66,11 @@ __attribute__((weak)) void app_on_fault(uint32_t reason, uintptr_t pc) {
 }
 
 __attribute__((weak)) void app_on_exit(int code) { (void)code; }  /* main() then parks the CPU */
+
+__attribute__((weak)) void app_helper_main(unsigned helper, void *ctx) {  /* the helper then parks */
+    (void)helper;
+    (void)ctx;
+}
 
 /* ---- UART 0 after a fault ----
  * Inside isr_hardfault (above every interrupt) or isr_riscv_machine_exception (interrupts off), the
@@ -308,8 +318,8 @@ void bsp_clear_caches(void) {
  * (FULLSPEED), the CPU clock. A start stops it, clears it and sets mtimecmp to `cycles`; the
  * interrupt follows the restart by `cycles` cycles plus a fixed latency. mtime and mtimecmp have 64
  * bits, so any 32-bit `cycles` is a one-shot delay (28.6 s at 150 MHz); 0 only counts.
- * bsp_cycle_timer_read() is mtime, since the start. mtime is shared with core 1, which the BSP never
- * starts; nothing of pico-sdk's uses it.
+ * bsp_cycle_timer_read() is mtime, since the start. mtime is shared with core 1, which never uses it
+ * (a helper calls only bsp_cycle_count, its own core's counter); nothing of pico-sdk's uses it.
  * The handler is a plain function on both cores:
  *  - Cortex-M33: it is the interrupt's own handler, in pico-sdk's RAM vector table, at priority 0;
  *    LR holds EXC_RETURN and the interrupted context is stacked. While the timer runs, BASEPRI holds
@@ -422,13 +432,14 @@ void __not_in_flash_func(bsp_cycle_timer_ack)(void) { bsp_cycle_timer_stop(); }
  * core then parks, still serving USB, so that picotool can reboot the board through pico-sdk's reset
  * interface and load the next firmware. Not if the fault interrupted the USB code: the board is then
  * unreachable over USB until a power cycle (the hub's, through lean-hwbridge). A fault inside the
- * fault path parks the core at once, without USB. */
-static void __attribute__((noreturn)) on_fault(uintptr_t pc) {
+ * fault path parks the core at once, without USB. Core 0 only: a fault on core 1, the helper, parks
+ * it and has core 0 report it (helper_fault, below). */
+static void __attribute__((noreturn)) on_fault(uint32_t reason, uintptr_t pc) {
     bool serve_usb = false;
     if (!in_fault) {
         serve_usb = fault_usb_ok = !usb_interrupted();
         in_fault = true;
-        app_on_fault(APP_FAULT_HARD, pc);
+        app_on_fault(reason, pc);
         fault_usb_drain();
     }
     for (;;) {
@@ -436,35 +447,162 @@ static void __attribute__((noreturn)) on_fault(uintptr_t pc) {
     }
 }
 
+static void __attribute__((noreturn)) helper_fault(uintptr_t pc);
+
 #ifdef __arm__
 /* A handler in C cannot find the frame the core stacked, so each fault enters here first. The frame
  * is on the main or the process stack, as bit 2 of EXC_RETURN (lr) says, and its word 6 is the
  * address of the faulting instruction (of a later one for an imprecise bus fault). MemManage,
  * BusFault and UsageFault escalate to HardFault unless an application enables them (SHCSR). */
-void __attribute__((used, noreturn)) bsp_fault_stacked(const uint32_t *frame) { on_fault(frame[6]); }
+void __attribute__((used, noreturn)) bsp_fault_stacked(const uint32_t *frame) { on_fault(APP_FAULT_HARD, frame[6]); }
+
+/* On core 1 the stack may be what failed: its limit (MSPLIM, set by helper_entry) stopped a push, the
+ * frame was not stacked and the stack pointer sits at the limit. So the helper's fault path drops the
+ * limit and moves to a stack of the BSP's before any C runs. */
+uint64_t bsp_helper_fault_stack[32]; /* 256 bytes */
+
+void __attribute__((used, noreturn)) __not_in_flash_func(bsp_helper_fault_stacked)(const uint32_t *frame) {
+    const bool overflow = m33_hw->cfsr & M33_CFSR_UFSR_STKOF_BITS; /* no frame: pc unknown */
+    helper_fault(overflow ? 0u : frame[6]);
+}
+
+/* r0 is the frame. SIO's CPUID (0xd0000000) says which core faulted. */
+void __attribute__((naked, used)) bsp_fault_dispatch(void) {
+    __asm volatile("movw r1, #0x0000\n\tmovt r1, #0xd000\n\tldr r1, [r1]\n\tcbnz r1, 1f\n\t"
+                   "b bsp_fault_stacked\n"
+                   "1:\n\tmovs r1, #0\n\tmsr msplim, r1\n\t"
+                   "movw r1, #:lower16:bsp_helper_fault_stack+256\n\t"
+                   "movt r1, #:upper16:bsp_helper_fault_stack+256\n\tmov sp, r1\n\t"
+                   "b bsp_helper_fault_stacked\n");
+}
 
 #define BSP_FAULT_ENTRY(handler)                                                              \
     void __attribute__((naked)) handler(void) {                                               \
-        __asm volatile("tst lr, #4\n\tite eq\n\tmrseq r0, msp\n\tmrsne r0, psp\n\tb bsp_fault_stacked\n"); \
+        __asm volatile("tst lr, #4\n\tite eq\n\tmrseq r0, msp\n\tmrsne r0, psp\n\tb bsp_fault_dispatch\n"); \
     }
 BSP_FAULT_ENTRY(isr_hardfault)
 BSP_FAULT_ENTRY(isr_memmanage)
 BSP_FAULT_ENTRY(isr_busfault)
 BSP_FAULT_ENTRY(isr_usagefault)
 #else
-/* Every synchronous exception lands here, straight from the vector table: this never returns, so
- * it needs no trap frame of its own. In RAM, as the vector table is: its `j` cannot reach flash. */
+/* Every synchronous exception lands here, straight from the vector table, on either core: this
+ * never returns, so it needs no trap frame of its own. In RAM, as the vector table is: its `j` cannot
+ * reach flash. */
 void __not_in_flash_func(isr_riscv_machine_exception)(void) {
     uintptr_t pc;
     __asm volatile("csrr %0, mepc" : "=r"(pc));
-    on_fault(pc);
+    if (get_core_num()) helper_fault(pc);
+    on_fault(APP_FAULT_HARD, pc);
 }
 #endif
+
+/* ---- helper cores (contract 1.6): core 1 is helper 1 ----
+ * Until the first bsp_helper_start, core 1 stays where the boot ROM leaves it, asleep in its wait for
+ * a launch. A start resets core 1 into that wait again (multicore_reset_core1) and launches it on the
+ * application's stack (multicore_launch_core1_with_stack), so each start begins from the same state:
+ * pico-sdk's per-core set-up then runs on core 1 (the FPU and the double coprocessor on, exclusive
+ * accesses through the global monitor, so that atomics work across the cores), and helper_entry
+ * below. When app_helper_main returns, core 1 parks in a WFE loop in RAM, interrupts off: it executes
+ * nothing between events, and nothing from flash when one wakes it, so a parked helper costs core 0
+ * nothing. A start takes the launch handshake with the boot ROM, a few microseconds.
+ * A fault on core 1 parks it and rings doorbell 7 to core 0. On the Cortex-M33 that doorbell's
+ * interrupt is routed to core 0's NMI (EPPB NMI_MASK0), which no masking holds off, so the report
+ * comes at once, even while core 0 spins with interrupts masked. On the Hazard3, which has no such
+ * routing, it is an interrupt of the highest priority, taken when core 0 lets interrupts in, and core
+ * 0 also looks at its next bsp_helper_start, bsp_helper_busy or tick. */
+#define HELPER_BELL (1u << 7)
+#define HELPER_STACK_MIN 512u /* pico-sdk's per-core set-up runs on it before helper_entry */
+
+static volatile bool helper_running; /* from bsp_helper_start until app_helper_main returns */
+static volatile bool helper_faulted;
+static volatile uintptr_t helper_fault_pc;
+static void *volatile helper_stack;
+static void *volatile helper_ctx;
+static bool helper_ready; /* core 0's side set up, at the first start */
+
+/* Core 1: never returns. */
+static void __attribute__((noreturn)) __not_in_flash_func(helper_fault)(uintptr_t pc) {
+    helper_fault_pc = pc;
+    __atomic_store_n(&helper_faulted, true, __ATOMIC_SEQ_CST);
+    sio_hw->doorbell_out_set = HELPER_BELL;
+    for (;;) __wfe();
+}
+
+/* Core 0: report a helper's fault, unless core 0 is reporting its own. */
+static void helper_fault_report(void) {
+    if (in_fault || !__atomic_load_n(&helper_faulted, __ATOMIC_ACQUIRE)) return;
+    (void)save_and_disable_interrupts();
+    on_fault(APP_FAULT_HELPER, helper_fault_pc);
+}
+
+static void helper_fault_check(void) {
+    if (get_core_num() == 0) helper_fault_report();
+}
+
+#ifdef __arm__
+void isr_nmi(void) {
+    if (!(sio_hw->doorbell_in_set & HELPER_BELL)) return;
+    sio_hw->doorbell_in_clr = HELPER_BELL;
+    helper_fault_report();
+}
+#else
+static void helper_bell_irq(void) {
+    sio_hw->doorbell_in_clr = HELPER_BELL;
+    helper_fault_report();
+}
+#endif
+
+static void helper_setup(void) {
+    if (helper_ready) return;
+    sio_hw->doorbell_in_clr = HELPER_BELL;
+#ifdef __arm__
+    eppb_hw->nmi_mask[0] |= 1u << SIO_IRQ_BELL;
+#else
+    irq_set_exclusive_handler(SIO_IRQ_BELL, helper_bell_irq);
+    irq_set_priority(SIO_IRQ_BELL, PICO_HIGHEST_IRQ_PRIORITY);
+    irq_set_enabled(SIO_IRQ_BELL, true);
+#endif
+    helper_ready = true;
+}
+
+/* Core 1, from pico-sdk's core1_wrapper once its per-core set-up ran. */
+static void __attribute__((noreturn)) __not_in_flash_func(helper_entry)(void) {
+    (void)save_and_disable_interrupts();
+#ifdef __arm__
+    __asm volatile("msr msplim, %0" : : "r"(helper_stack) : "memory"); /* an overflow faults */
+#endif
+    cycle_counter_start(); /* the core's own counter, for bsp_cycle_count */
+    app_helper_main(1, helper_ctx);
+    __atomic_store_n(&helper_running, false, __ATOMIC_SEQ_CST);
+    for (;;) __wfe();
+}
+
+bool bsp_helper_start(unsigned helper, void *stack, size_t stack_bytes, void *ctx) {
+    helper_fault_check();
+    if (helper != 1 || stack == NULL || (((uintptr_t)stack | stack_bytes) & 15u) || stack_bytes < HELPER_STACK_MIN)
+        return false;
+    if (__atomic_load_n(&helper_running, __ATOMIC_ACQUIRE)) return false;
+    helper_setup();
+    helper_stack = stack;
+    helper_ctx = ctx;
+    __atomic_store_n(&helper_running, true, __ATOMIC_SEQ_CST);
+    multicore_reset_core1();
+    multicore_launch_core1_with_stack(helper_entry, stack, stack_bytes);
+    return true;
+}
+
+bool bsp_helper_busy(unsigned helper) {
+    helper_fault_check();
+    return helper == 1 && __atomic_load_n(&helper_running, __ATOMIC_ACQUIRE);
+}
+
+unsigned __not_in_flash_func(bsp_core_index)(void) { return get_core_num(); }
 
 /* ---- the firmware's entry point ---- */
 
 static bool tick(repeating_timer_t *timer) {
     (void)timer;
+    helper_fault_check();
     app_tick(to_ms_since_boot(get_absolute_time()));
     return true;
 }

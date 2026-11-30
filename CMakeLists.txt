@@ -38,7 +38,11 @@ target_include_directories(firmware PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include)
 set(LEAN_BSP_BSP_DEFINES ${LEAN_BSP_APP_DEFINES})
 list(FILTER LEAN_BSP_BSP_DEFINES INCLUDE REGEX "^BSP_")
 target_compile_definitions(firmware PRIVATE ${LEAN_BSP_BSP_DEFINES})
-target_link_libraries(firmware PRIVATE pico_stdlib hardware_watchdog hardware_xip_cache hardware_flash)
+target_link_libraries(firmware PRIVATE pico_stdlib pico_multicore hardware_watchdog hardware_xip_cache
+                      hardware_flash)
+# Core 1 is the application's helper and always runs on the stack the application gives it
+# (bsp_helper_start): pico-sdk reserves none for it, so that the memory layout stays as it was.
+target_compile_definitions(firmware PRIVATE PICO_CORE1_STACK_SIZE=0)
 target_link_options(firmware PRIVATE "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free")
 # An archive the application built itself, linked after the objects, with the flags it needs
 if(LEAN_BSP_APP_LIB)
