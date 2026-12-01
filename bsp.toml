@@ -41,7 +41,7 @@ zero_overwrite = false               # the W25Q32RV specifies programming for er
 
 [bsp.mcu]                            # contract 1.5: what the application runs on
 vendor = "Raspberry Pi"
-part = "RP2350A"                     # the QFN-60 package, as pico-sdk's board header names it (PICO_RP2350A)
+part = "RP2350A"                     # the QFN-60 package, as Raspberry Pi's Pico 2 datasheet names it; the marking adds the die stepping, which varies between boards
 families = ["RP2350"]
 checked = false                      # declared only
 reserved = ["USBCTRL", "QMI", "XIP", "CLOCKS", "PLL_SYS", "PLL_USB", "XOSC", "TIMER0", "WATCHDOG", "SIO", "GPIO25", "QSPI_SS", "DWT"]
